@@ -15,7 +15,11 @@
 // APT_TEST_KEY_URL is optional: without it the key is expected to already be in
 // your default keyring. APT_TEST_ARCH defaults to amd64.
 //
-// Also needs gpg and dpkg on PATH.
+// A repository signs its Release either clearsigned, as InRelease, or detached,
+// as Release + Release.gpg; many publish both. The signature tests run once for
+// each form the repository serves, and the mirror serves only that form.
+//
+// Also needs gpg on PATH.
 
 import { $ } from "bun";
 import { afterAll, beforeAll, expect, test } from "bun:test";
@@ -34,10 +38,37 @@ if (!configured) {
 	console.log("tamper.test.ts: skipped (set APT_TEST_REPO, APT_TEST_PACKAGE, APT_TEST_FINGERPRINT to run)");
 }
 
+/** The signed Release as one form carries it: clearsigned, or a body and its detached signature. */
+type Signed = { inrelease: string } | { release: string; releaseGpg: Uint8Array };
+type Form = "InRelease" | "Release.gpg";
+
+async function fetchIfPresent(url: string): Promise<Response | undefined> {
+	const res = await fetch(url);
+	return res.ok ? res : undefined;
+}
+
+// Fetched at load, not in beforeAll: which tests exist depends on which forms
+// the repository serves.
+const signed: Partial<Record<Form, Signed>> = {};
+if (configured) {
+	const dist = `${REPO}/dists/stable`;
+	const inrelease = await fetchIfPresent(`${dist}/InRelease`);
+	if (inrelease) signed.InRelease = { inrelease: await inrelease.text() };
+	const release = await fetchIfPresent(`${dist}/Release`);
+	const releaseGpg = await fetchIfPresent(`${dist}/Release.gpg`);
+	if (release && releaseGpg) {
+		signed["Release.gpg"] = {
+			release: await release.text(),
+			releaseGpg: new Uint8Array(await releaseGpg.arrayBuffer()),
+		};
+	}
+	if (!signed.InRelease && !signed["Release.gpg"]) throw new Error(`${dist} serves neither InRelease nor Release.gpg`);
+}
+const forms: Form[] = ["InRelease", "Release.gpg"];
+
 const work = mkdtempSync(join(tmpdir(), "tamper-"));
 /** undefined means "use the default keyring" */
 let keyring: string | undefined;
-let inrelease: string;
 let packages: Uint8Array;
 
 beforeAll(async () => {
@@ -51,7 +82,6 @@ beforeAll(async () => {
 		await $`gpg --dearmor --output ${keyring} ${asc}`.quiet();
 	}
 
-	inrelease = await (await fetch(`${REPO}/dists/stable/InRelease`)).text();
 	packages = new Uint8Array(
 		await (await fetch(`${REPO}/dists/stable/main/binary-${ARCH}/Packages.gz`)).arrayBuffer(),
 	);
@@ -60,14 +90,22 @@ beforeAll(async () => {
 afterAll(() => rmSync(work, { recursive: true, force: true }));
 
 /** Serve a mirror, run the program against it in --check mode, return its output. */
-async function run(mirror: { inrelease: string; packages: Uint8Array }, fingerprint = FPR!, keys = keyring) {
+async function run(mirror: { signed: Signed; packages: Uint8Array }, fingerprint = FPR!, keys = keyring) {
+	const files = new Map<string, string | Uint8Array>();
+	if ("inrelease" in mirror.signed) {
+		files.set("/dists/stable/InRelease", mirror.signed.inrelease);
+	} else {
+		files.set("/dists/stable/Release", mirror.signed.release);
+		files.set("/dists/stable/Release.gpg", mirror.signed.releaseGpg);
+	}
+	files.set(`/dists/stable/main/binary-${ARCH}/Packages.gz`, mirror.packages);
+
 	const server = Bun.serve({
 		port: 0,
 		fetch(req) {
-			const path = new URL(req.url).pathname;
-			if (path.endsWith("/dists/stable/InRelease")) return new Response(mirror.inrelease);
-			if (path.endsWith(`/main/binary-${ARCH}/Packages.gz`)) return new Response(mirror.packages);
-			return new Response("not found", { status: 404 });
+			const path = new URL(req.url).pathname.replace(/^\/mirror/, "");
+			const body = files.get(path);
+			return body === undefined ? new Response("not found", { status: 404 }) : new Response(body);
 		},
 	});
 	try {
@@ -93,45 +131,60 @@ async function run(mirror: { inrelease: string; packages: Uint8Array }, fingerpr
 	}
 }
 
-test.skipIf(!configured)("a clean mirror is accepted", async () => {
-	const { out, code } = await run({ inrelease, packages });
-	expect(code).toBe(0);
-	expect(out).toContain(`signed by ${FPR}`);
-	expect(out).toMatch(/selected: {3}\S+/);
-});
+/** The same document with a field inside the signed body changed. */
+function tampered(s: Signed): Signed {
+	const edit = (text: string) => {
+		const bad = text.replace(/^(Codename:.*)$/m, "$1x");
+		expect(bad).not.toBe(text);
+		return bad;
+	};
+	return "inrelease" in s ? { inrelease: edit(s.inrelease) } : { ...s, release: edit(s.release) };
+}
 
-test.skipIf(!configured)("a modified InRelease body is rejected", async () => {
-	// Same signature, different content: change a field inside the signed body.
-	const bad = inrelease.replace(/^(Codename:.*)$/m, "$1x");
-	expect(bad).not.toBe(inrelease);
-	const { out, code } = await run({ inrelease: bad, packages });
-	expect(code).not.toBe(0);
-	expect(out).toContain("signature check failed");
-});
+/** Whichever form the repository serves, for the tests that are about the index, not the signature. */
+const any = () => (signed.InRelease ?? signed["Release.gpg"])!;
+
+for (const form of forms) {
+	const skip = !configured || !signed[form];
+
+	test.skipIf(skip)(`${form}: a clean mirror is accepted`, async () => {
+		const { out, code } = await run({ signed: signed[form]!, packages });
+		expect(code).toBe(0);
+		expect(out).toContain(`signed by ${FPR}`);
+		expect(out).toMatch(/selected: {3}\S+/);
+	});
+
+	test.skipIf(skip)(`${form}: a modified Release body is rejected`, async () => {
+		// Same signature, different content.
+		const { out, code } = await run({ signed: tampered(signed[form]!), packages });
+		expect(code).not.toBe(0);
+		expect(out).toContain(`signature check failed for ${form}`);
+	});
+
+	test.skipIf(skip)(`${form}: a good signature from an unexpected key is rejected`, async () => {
+		// The pin is what gives the signature meaning: right signature, wrong key.
+		const other = "0000000000000000000000000000000000000000";
+		const { out, code } = await run({ signed: signed[form]!, packages }, other);
+		expect(code).not.toBe(0);
+		expect(out).toContain(`not by the expected ${other}`);
+	});
+
+	test.skipIf(skip)(`${form}: a missing key is reported as something to import`, async () => {
+		const empty = join(work, "empty.gpg");
+		await Bun.write(empty, "");
+		const { out, code } = await run({ signed: signed[form]!, packages }, FPR!, empty);
+		expect(code).not.toBe(0);
+		expect(out).toContain("not in");
+		expect(out).toContain("gpg --import");
+	});
+}
 
 test.skipIf(!configured)("a modified package index is rejected", async () => {
 	// Valid signature, but the index it vouches for is not what we serve.
 	const bad = new Uint8Array(packages);
 	const last = bad.length - 1;
 	bad[last] = (bad[last] ?? 0) ^ 0xff;
-	const { out, code } = await run({ inrelease, packages: bad });
+	const { out, code } = await run({ signed: any(), packages: bad });
 	expect(code).not.toBe(0);
 	expect(out).toMatch(/sha256 mismatch|got \d+ bytes/);
-});
-
-test.skipIf(!configured)("a good signature from an unexpected key is rejected", async () => {
-	// The pin is what gives the signature meaning: right signature, wrong key.
-	const other = "0000000000000000000000000000000000000000";
-	const { out, code } = await run({ inrelease, packages }, other);
-	expect(code).not.toBe(0);
-	expect(out).toContain(`not by the expected ${other}`);
-});
-
-test.skipIf(!configured)("a missing key is reported as something to import", async () => {
-	const empty = join(work, "empty.gpg");
-	await Bun.write(empty, "");
-	const { out, code } = await run({ inrelease, packages }, FPR!, empty);
-	expect(code).not.toBe(0);
-	expect(out).toContain("not in");
-	expect(out).toContain("gpg --import");
 });

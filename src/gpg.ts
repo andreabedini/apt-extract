@@ -16,17 +16,37 @@ export function normalizeFingerprint(fpr: string): string {
 	return fpr.replace(/\s+/g, "").toUpperCase();
 }
 
+/** Verify a clearsigned document and return its body. */
+export async function verifyClearsigned(path: string, fingerprint: string, keyring?: string): Promise<string> {
+	await verify([path], basename(path), fingerprint, keyring);
+	return clearsignedBody(readFileSync(path, "utf8"), basename(path));
+}
+
 /**
- * Verify a clearsigned document and return its body.
+ * Verify a document against a detached signature and return the document.
  *
+ * What is returned is read from the same file gpg checked, so the bytes that
+ * are parsed are the bytes that were verified.
+ */
+export async function verifyDetached(
+	sigPath: string,
+	dataPath: string,
+	fingerprint: string,
+	keyring?: string,
+): Promise<string> {
+	await verify([sigPath, dataPath], basename(sigPath), fingerprint, keyring);
+	return readFileSync(dataPath, "utf8");
+}
+
+/**
  * gpg exits 0 for a good signature from a key you hold but have never
  * certified, so the exit code alone is not a decision — the VALIDSIG
  * fingerprint is. Comparing it to a pinned value is what makes "signed"
  * mean "signed by the party we meant".
  */
-export async function verifyClearsigned(path: string, fingerprint: string, keyring?: string): Promise<string> {
+async function verify(files: string[], label: string, fingerprint: string, keyring?: string): Promise<void> {
 	const args = keyring ? ["--no-default-keyring", "--keyring", keyring] : [];
-	const res = await $`gpg ${args} --status-fd 1 --verify ${path}`.quiet().nothrow();
+	const res = await $`gpg ${args} --status-fd 1 --verify -- ${files}`.quiet().nothrow();
 	const status = res.stdout.toString();
 
 	if (status.includes("[GNUPG:] NO_PUBKEY")) {
@@ -36,16 +56,14 @@ export async function verifyClearsigned(path: string, fingerprint: string, keyri
 				`  import it out of band first, e.g.:  curl -fsSL <key-url> | gpg --import`,
 		);
 	}
-	if (res.exitCode !== 0) die(`signature check failed for ${basename(path)}:\n${res.stderr.toString().trim()}`);
+	if (res.exitCode !== 0) die(`signature check failed for ${label}:\n${res.stderr.toString().trim()}`);
 
 	const validsig = status.split("\n").find((l) => l.startsWith("[GNUPG:] VALIDSIG "));
 	const signer = validsig?.split(/\s+/)[2];
-	if (!signer) die(`gpg reported no VALIDSIG for ${basename(path)}:\n${status.trim()}`);
+	if (!signer) die(`gpg reported no VALIDSIG for ${label}:\n${status.trim()}`);
 	if (normalizeFingerprint(signer) !== fingerprint) {
-		die(`${basename(path)} is signed by ${signer}, not by the expected ${fingerprint}`);
+		die(`${label} is signed by ${signer}, not by the expected ${fingerprint}`);
 	}
-
-	return clearsignedBody(readFileSync(path, "utf8"), basename(path));
 }
 
 /** The signed payload of a clearsigned document: between the armor headers and the signature. */

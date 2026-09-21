@@ -39,13 +39,14 @@ This tool keeps all three.
 ## What it does
 
 1. Fetches `dists/<suite>/InRelease` and verifies the clearsignature with `gpg`,
-   then **asserts the signer is the fingerprint you named**. `gpg` exits 0 for a
-   good signature from any key in your keyring, so the exit code alone decides
-   nothing; the pin does.
+   or, if the repository has no `InRelease`, `Release` and its detached
+   `Release.gpg`, as apt does. Either way it then **asserts the signer is the
+   fingerprint you named**. `gpg` exits 0 for a good signature from any key in
+   your keyring, so the exit code alone decides nothing; the pin does.
 2. Rejects an index whose `Valid-Until` has passed, so a stale or replayed index
    can't be served back to you indefinitely.
 3. Fetches `Packages.gz` (or `Packages`) and checks it against the SHA256 from
-   that verified `InRelease`. Only the `SHA256:` list is read — never `MD5Sum:`
+   that verified `Release`. Only the `SHA256:` list is read — never `MD5Sum:`
    or `SHA1:`.
 4. Picks a version: newest by default, `--version` for an exact one, `--pick` for
    a prompt, `--list` to just look.
@@ -163,7 +164,7 @@ Three external programs, and no others:
 
 | program | needed when                | for                                        |
 | ------- | -------------------------- | ------------------------------------------ |
-| `gpg`   | a repository is the source | verifying the `InRelease` clearsignature   |
+| `gpg`   | a repository is the source | verifying the signature over `Release`     |
 | `sudo`  | something is installed     | `mkdir -p` and `rsync`, and nothing else   |
 | `rsync` | something is installed     | the staged tree into `<dest>/<package>`    |
 
@@ -321,9 +322,8 @@ out and back in.**
   not for system packages.
 - **Not an uninstaller.** `sudo rm -rf <dest>/<package>` and delete the
   `environment.d` file.
-- **Not a mirror client.** Flat repositories (`deb <url> ./`) and
-  `Release`+`Release.gpg` (detached, as opposed to clearsigned `InRelease`) are
-  not supported.
+- **Not a mirror client.** Flat repositories (`deb <url> ./`) are not
+  supported.
 - **`rsync --delete`** means anything you added by hand under
   `<dest>/<package>` is removed on upgrade.
 
@@ -339,6 +339,9 @@ bun test
 - `control.test.ts` — parser tests on `Packages` and `Release` fixtures. No network.
 - `deb.test.ts` — which single argument is a `.deb` and which is a repository URL.
   No network.
+- `repo.test.ts` — which signed form of `Release` is fetched: `InRelease` first,
+  and `Release` + `Release.gpg` only when `InRelease` is a 404, never after any
+  other error. Needs `gpg`, but no network and no key.
 - `debformat.test.ts` — what the `.deb` reader accepts and what it refuses: member
   order, `ar` long-name extensions, every compression `deb(5)` allows, and the
   hostile shapes — a path that climbs out of the package, an absolute path, a
@@ -346,10 +349,11 @@ bun test
   built byte by byte, because `tar` and `ar` decline to produce them. No network,
   no `dpkg`, no `tar`.
 - `tamper.test.ts` — serves a local mirror of a real signed repository and asserts
-  that a modified `InRelease`, a modified package index, a good signature from an
-  unexpected key, and a missing key are each refused. A valid signature can't be
-  fabricated, so this one needs a real repository to mirror and skips unless you
-  name one:
+  that a modified `Release`, a modified package index, a good signature from an
+  unexpected key, and a missing key are each refused, for each signed form
+  (`InRelease`, or `Release` + `Release.gpg`) the repository serves. A valid
+  signature can't be fabricated, so this one needs a real repository to mirror
+  and skips unless you name one:
 
   ```sh
   APT_TEST_REPO=https://apt.example.com/some-app/stable \

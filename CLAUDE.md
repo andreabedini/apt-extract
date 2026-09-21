@@ -38,9 +38,14 @@ carries; it is the only thing `.releaserc.json` runs at release time.
 
 ## Invariants — don't weaken these
 
-1. **Nothing is used before it is verified.** Signature over `InRelease` →
-   SHA256 of the package index from that verified `InRelease` → SHA256 of the
+1. **Nothing is used before it is verified.** Signature over `Release` →
+   SHA256 of the package index from that verified `Release` → SHA256 of the
    `.deb` from that verified index. Every hop, every run.
+
+   The signature is the clearsigned `InRelease` or, when that is a 404 and only
+   then, the detached `Release` + `Release.gpg`, as apt does. Both forms are
+   held to the same pin, and the body parsed is the file gpg checked, never a
+   second fetch.
 
    A `.deb` named directly has no index, and is never dressed up as if it had
    one: it prints its digest and says nothing vouched for it. `sha256 ok` is
@@ -112,16 +117,20 @@ the record.
 - `vercmp.test.ts` — differential against `dpkg`, no network.
 - `control.test.ts` — pure parser tests on fixtures, no network.
 - `deb.test.ts` — argument classification (`.deb` vs. repository URL), no network.
+- `repo.test.ts` — which signed form of `Release` is fetched: `InRelease` first,
+  the detached pair only after a 404. Serves junk over `Bun.serve`, so it needs
+  `gpg` but no network and no key.
 - `debformat.test.ts` — what the `.deb` reader accepts and refuses, including the
   hostile shapes `tar` and `ar` will not build for you. Fixtures are assembled
   byte by byte in the test; the xz and bzip2 ones are embedded base64, because
   neither can be produced from JavaScript and a skipped test never runs. No
   network, no `dpkg`, no `tar`.
 - `tamper.test.ts` — mirrors a real signed repository over `Bun.serve` and checks
-  that tampering is rejected. A valid signature can't be fabricated, so it needs a
-  repository named by `APT_TEST_REPO` / `APT_TEST_PACKAGE` /
-  `APT_TEST_FINGERPRINT` (plus optional `APT_TEST_KEY_URL`, `APT_TEST_ARCH`) and
-  skips cleanly when they are unset. Needs network and `gpg`.
+  that tampering is rejected, once for each signed form the repository serves.
+  A valid signature can't be fabricated, so it needs a repository named by
+  `APT_TEST_REPO` / `APT_TEST_PACKAGE` / `APT_TEST_FINGERPRINT` (plus optional
+  `APT_TEST_KEY_URL`, `APT_TEST_ARCH`) and skips cleanly when they are unset.
+  Needs network and `gpg`.
 
 `vercmp.test.ts` is the only test that needs `dpkg`, and it should stay that way:
 the program no longer requires dpkg at runtime, so a test that does is a test
