@@ -243,6 +243,10 @@ test("every compression deb(5) allows is read, and lzma says why it is not", asy
 	] as const) {
 		const out = await decompressBytes(name, new Uint8Array(body));
 		expect(await readTarEntry(bytes(out), "greeting.txt")).toBe("hello from a .deb\n");
+		// And streamed, as a real .deb is read: the decoder must also be run to
+		// the end, not abandoned once the wanted entry is in hand.
+		const streamed = decompressStream(name, bytes(new Uint8Array(body)));
+		expect(await readTarEntry(streamed, "greeting.txt")).toBe("hello from a .deb\n");
 	}
 
 	expect(() => decompressStream("data.tar.lzma", bytes(plain))).toThrow(/lzma/);
@@ -323,6 +327,65 @@ test("device nodes and fifos are refused", async () => {
 		await expect(
 			extractTar(bytes(tar([{ path: "./dev/null", type: "3" }])), join(dir, "into")),
 		).rejects.toThrow(/device nodes or fifos/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// GNU tar rejects both of these, so dpkg-deb -x fails on them. A parser that
+// only warned would leave whatever came before the damage to be installed.
+
+test("an archive that stops mid-entry is refused", async () => {
+	const dir = work();
+	try {
+		const whole = tar([
+			{ path: "./first", body: "complete\n" },
+			{ path: "./second", body: "x".repeat(2000) },
+		]);
+		// Keep the first entry, the second header and part of its body.
+		const cut = whole.slice(0, 512 + 512 + 512 + 700);
+		await expect(extractTar(bytes(cut), join(dir, "into"))).rejects.toThrow(/Truncated input/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a header that fails its checksum is refused", async () => {
+	const dir = work();
+	try {
+		const bad = tar([
+			{ path: "./first", body: "complete\n" },
+			{ path: "./second", body: "fine\n" },
+		]);
+		const at = 512 + 512 + 3; // a byte of the second path; the checksum is left as it was
+		bad[at] = bad[at]! ^ 0x01;
+		await expect(extractTar(bytes(bad), join(dir, "into"))).rejects.toThrow(/checksum/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a refusal is the error reported, even when the decoder fails to cancel", async () => {
+	// xz-decompress throws from cancel(), and stopping at a refusal cancels it.
+	// The loop that throws keeps its own error, so the refusal is what is seen.
+	const data = tar([
+		{ path: "./first", body: "fine\n" },
+		{ path: "../../escaped", body: "no\n" },
+	]);
+	const blocks = Array.from({ length: data.length / 512 }, (_, i) => data.subarray(i * 512, (i + 1) * 512));
+	const src = new ReadableStream<Uint8Array>({
+		pull(c) {
+			const next = blocks.shift();
+			if (next) c.enqueue(next);
+			else c.close();
+		},
+		cancel() {
+			throw new Error("the decoder could not tear down");
+		},
+	});
+	const dir = work();
+	try {
+		await expect(extractTar(src, join(dir, "into"))).rejects.toThrow(/points outside the package/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

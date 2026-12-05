@@ -345,9 +345,10 @@ bun test
 - `debformat.test.ts` — what the `.deb` reader accepts and what it refuses: member
   order, `ar` long-name extensions, every compression `deb(5)` allows, and the
   hostile shapes — a path that climbs out of the package, an absolute path, a
-  planted symlink written through, a hard link pointing outside. The fixtures are
-  built byte by byte, because `tar` and `ar` decline to produce them. No network,
-  no `dpkg`, no `tar`.
+  planted symlink written through, a hard link pointing outside, an archive that
+  stops mid-entry, a header that fails its checksum. The fixtures are built byte
+  by byte, because `tar` and `ar` decline to produce them. No network, no `dpkg`,
+  no `tar`.
 - `tamper.test.ts` — serves a local mirror of a real signed repository and asserts
   that a modified `Release`, a modified package index, a good signature from an
   unexpected key, and a missing key are each refused, for each signed form

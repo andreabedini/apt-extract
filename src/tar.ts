@@ -3,8 +3,15 @@
  *
  * The parsing is node-tar's. tar has enough dialects — v7, pre-POSIX ustar, GNU
  * long names, pax extended headers, base-256 numeric fields — that a second
- * parser would mostly be a source of new bugs. `debformat.test.ts` checks this
- * one against `dpkg-deb` on real packages.
+ * parser would mostly be a source of new bugs. Only its `Parser` is used: it
+ * reads a plain tar and decompresses nothing, because `compress.ts` already
+ * has. `debformat.test.ts` is the floor for what it accepts and refuses; the
+ * differential against `dpkg-deb -x` over real packages is the ceiling.
+ *
+ * The parser runs strict. Each thing it would otherwise only warn about — a
+ * header checksum failure, a missing path or link target, input that stops
+ * mid-entry — is something GNU tar also rejects, which makes `dpkg-deb -x`
+ * fail. Warning and carrying on would install part of a package.
  *
  * The *writing* is ours, because node-tar's extractor is deliberately safer
  * than a package installer is allowed to be. It drops setuid and setgid bits,
@@ -32,19 +39,40 @@
 
 import {
 	chmodSync,
-	createWriteStream,
+	closeSync,
 	linkSync,
 	lstatSync,
 	lutimesSync,
 	mkdirSync,
+	openSync,
 	rmSync,
 	symlinkSync,
 	utimesSync,
+	writeSync,
 } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
-import { Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
-import { Parser } from "tar";
+import { type EntryData, type ParseEvent, Parser } from "tar";
+
+/**
+ * The parser's events for a tar stream, in order.
+ *
+ * Read it to the end. Leaving early cancels `src`, and xz-decompress throws
+ * from its cancel; only a refusal, already an error, may stop partway.
+ */
+async function* parse(src: ReadableStream<Uint8Array>): AsyncGenerator<ParseEvent> {
+	const parser = new Parser({ strict: true });
+	// A body event is a view into the chunk last pushed, so each event is
+	// handled before the parser is asked for the next one or given more input.
+	for await (const chunk of src) {
+		parser.push(chunk);
+		for (let ev = parser.next(); ev; ev = parser.next()) yield ev;
+	}
+	parser.end();
+	for (let ev = parser.next(); ev; ev = parser.next()) yield ev;
+}
+
+/** A regular file whose body is arriving. */
+type Open = { fd: number; path: string; mode: number; mtime?: Date };
 
 /** Place every entry of `src` under `into`. Throws on the first refusal. */
 export async function extractTar(src: ReadableStream<Uint8Array>, into: string): Promise<void> {
@@ -53,87 +81,77 @@ export async function extractTar(src: ReadableStream<Uint8Array>, into: string):
 
 	/** Directories this code made, so ancestors aren't re-checked per entry. */
 	const ours = new Set<string>([root]);
-	/** File bodies stream while parsing continues; all must land before we finish. */
-	const writes: Promise<void>[] = [];
 	/** Applied at the end: writing a child bumps the mtime of its directory. */
 	const dirTimes = new Map<string, Date>();
-	/** Also deferred: a hard link's target is a body that is still streaming. */
-	const hardLinks: { from: string; to: string }[] = [];
-	let refusal: Error | undefined;
+	let open: Open | undefined;
 
-	const parser = new Parser({
-		onReadEntry(entry: any) {
-			if (refusal) {
-				entry.resume();
-				return;
+	try {
+		for await (const ev of parse(src)) {
+			if (ev.type === "entry") {
+				if (!ev.entry.ignore) open = place(root, ours, dirTimes, ev.entry);
+			} else if (ev.type === "body") {
+				if (open) writeAll(open.fd, ev.data);
+			} else if (ev.type === "entryEnd" && open) {
+				const done = open;
+				open = undefined;
+				closeSync(done.fd);
+				// chmod after the write: the open() mode is masked by the umask, and
+				// setuid is exactly the bit a package needs kept.
+				chmodSync(done.path, done.mode);
+				if (done.mtime) utimesSync(done.path, done.mtime, done.mtime);
 			}
-			try {
-				const write = place(root, ours, dirTimes, hardLinks, entry);
-				if (write) writes.push(write);
-				else entry.resume();
-			} catch (e) {
-				refusal ??= e as Error;
-				entry.resume();
-			}
-		},
-	});
+		}
+	} finally {
+		if (open) closeSync(open.fd);
+	}
 
-	await pipeline(Readable.fromWeb(src as any), parser);
-	// A body still in flight can fail after the parser is done with it.
-	const settled = await Promise.allSettled(writes);
-	if (refusal) throw refusal;
-	for (const s of settled) if (s.status === "rejected") throw s.reason;
-
-	for (const { from, to } of hardLinks) linkSync(from, to);
 	for (const [dir, mtime] of dirTimes) utimesSync(dir, mtime, mtime);
 }
 
-/** The contents of one file in a tar, or null if it holds no such file. */
+/**
+ * The contents of one file in a tar, or null if it holds no such file. The
+ * whole archive is read, not just up to the file: one that is damaged further
+ * on is refused here as it would be when unpacked.
+ */
 export async function readTarEntry(src: ReadableStream<Uint8Array>, want: string): Promise<string | null> {
 	let found: string | null = null;
-	const parser = new Parser({
-		onReadEntry(entry: any) {
-			const path = String(entry.path).replace(/^\.\//, "");
-			if (found !== null || path !== want) {
-				entry.resume();
-				return;
-			}
-			const chunks: Buffer[] = [];
-			entry.on("data", (c: Buffer) => chunks.push(c));
-			entry.on("end", () => {
-				found = Buffer.concat(chunks).toString("utf8");
-			});
-		},
-	});
-	await pipeline(Readable.fromWeb(src as any), parser);
+	let chunks: Uint8Array[] | undefined;
+	for await (const ev of parse(src)) {
+		if (ev.type === "entry") {
+			if (found === null && !ev.entry.ignore && ev.entry.path.replace(/^\.\//, "") === want) chunks = [];
+		} else if (ev.type === "body") {
+			// Copied: the parser reuses the chunk this is a view into.
+			chunks?.push(ev.data.slice());
+		} else if (ev.type === "entryEnd" && chunks) {
+			found = Buffer.concat(chunks).toString("utf8");
+			chunks = undefined;
+		}
+	}
 	return found;
 }
 
+function writeAll(fd: number, data: Uint8Array): void {
+	for (let off = 0; off < data.length; ) off += writeSync(fd, data, off, data.length - off);
+}
+
 /**
- * Put one entry in place. Metadata operations are synchronous so that the tar's
- * own ordering is preserved — a directory exists before its children are
- * written — while a file body is returned as a promise to stream in the
- * background. Returns null when the entry needs no body.
+ * Put one entry in place, in the tar's own order: a directory exists before
+ * its children are written, and a hard link's target before the link. Returns
+ * the open file when the entry has a body to write.
  */
-function place(
-	root: string,
-	ours: Set<string>,
-	dirTimes: Map<string, Date>,
-	hardLinks: { from: string; to: string }[],
-	entry: any,
-): Promise<void> | null {
-	const rel = String(entry.path);
-	const type = String(entry.type);
+function place(root: string, ours: Set<string>, dirTimes: Map<string, Date>, entry: EntryData): Open | undefined {
+	const rel = entry.path;
+	const type = entry.type;
 	const target = safeJoin(root, rel);
-	const mtime = entry.mtime instanceof Date ? entry.mtime : undefined;
+	const mtime = entry.mtime;
 
 	if (type === "Directory") {
 		if (target !== root) {
 			makeDir(root, ours, target);
-			chmodSync(target, typeof entry.mode === "number" ? entry.mode & 0o7777 : 0o755);
+			chmodSync(target, entry.mode ?? 0o755);
 		}
 		if (mtime) dirTimes.set(target, mtime);
-		return null;
+		return undefined;
 	}
 
 	if (type === "CharacterDevice" || type === "BlockDevice" || type === "FIFO") {
@@ -149,29 +167,25 @@ function place(
 		// The target is data, recorded as the package wrote it and never followed.
 		symlinkSync(String(entry.linkpath), target);
 		// lutimes, not utimes: the link's own mtime, not that of whatever it
-		// points at — which at this moment may not have been written yet.
+		// points at — which may not have been written yet.
 		if (mtime) lutimesSync(target, mtime, mtime);
-		return null;
+		return undefined;
 	}
 
 	if (type === "Link") {
-		// Deferred: the file this points at is very likely still streaming. The
-		// path is checked now, while there is still an entry to name in the error.
-		hardLinks.push({ from: safeJoin(root, String(entry.linkpath)), to: target });
-		return null;
+		// Every earlier entry is complete on disk by now, so this links what GNU
+		// tar would link: the file as it stands at this point in the archive.
+		linkSync(safeJoin(root, String(entry.linkpath)), target);
+		return undefined;
 	}
 
 	if (type !== "File" && type !== "ContiguousFile") {
 		throw new Error(`refusing ${rel}: unsupported tar entry type ${type}`);
 	}
 
-	const mode = typeof entry.mode === "number" ? entry.mode & 0o7777 : 0o644;
-	return pipeline(entry, createWriteStream(target)).then(() => {
-		// chmod after the write: the open() mode is masked by the umask, and
-		// setuid is exactly the bit a package needs kept.
-		chmodSync(target, mode);
-		if (mtime) utimesSync(target, mtime, mtime);
-	});
+	// "wx": the path was just cleared, and an exclusive create cannot follow a
+	// symlink that something put there since.
+	return { fd: openSync(target, "wx", 0o600), path: target, mode: entry.mode ?? 0o644, mtime };
 }
 
 /** Create a directory and any missing parent, refusing to walk through a symlink. */
