@@ -7,7 +7,7 @@
 import { $ } from "bun";
 import { join } from "node:path";
 import { parseControl, parseRelease, type Release, type Stanza } from "./control.ts";
-import { verifyClearsigned, verifyDetached } from "./gpg.ts";
+import { checkClearsigned, verifyDetached } from "./gpg.ts";
 import { die, get, sha256 } from "./util.ts";
 import { compareVersions } from "./version.ts";
 
@@ -39,22 +39,47 @@ export async function fetchRelease(ref: RepoRef, trust: Trust, work: string): Pr
  * two are equally strong: either way gpg checks the bytes on disk and the
  * signer is held to the pin.
  *
- * Only a 404 sends us to the older form. Any other failure to fetch InRelease
- * is a failure, not a hint that the repository is laid out differently.
+ * Two things send us to the detached form: a 404 for InRelease, and an
+ * InRelease whose signature is bad. The second is a publisher's mistake that
+ * happens in practice (a binary-mode signature over the wrong bytes, wrapped in
+ * a clearsign frame) while Release.gpg is fine. Falling back on it gives an
+ * attacker nothing: anyone who can corrupt InRelease can make it a 404, which
+ * already sends us here, and the detached form is held to the same pin and the
+ * same Valid-Until. Only the detached form's own bytes are parsed.
+ *
+ * Nothing else falls back. A failure to fetch InRelease other than a 404 is not
+ * a hint about layout, and a missing key or an unexpected signer is about the
+ * keys, so the detached form would only say it again.
  */
 async function verifiedReleaseBody(dist: string, trust: Trust, work: string): Promise<string> {
 	const res = await fetch(`${dist}/InRelease`);
 	if (res.ok) {
 		const path = join(work, "InRelease");
-		await Bun.write(path, await res.text());
-		return verifyClearsigned(path, trust.fingerprint, trust.keyring);
+		await Bun.write(path, new Uint8Array(await res.arrayBuffer()));
+		const r = await checkClearsigned(path, trust.fingerprint, trust.keyring);
+		if ("body" in r) return r.body;
+		if (r.failure.kind !== "bad") die(r.failure.message);
+		console.error(`warning: ${r.failure.message}\n  trying Release + Release.gpg, held to the same key`);
+		return verifiedDetached(dist, trust, work, "InRelease has a bad signature");
 	}
 	if (res.status !== 404) die(`GET ${dist}/InRelease -> ${res.status} ${res.statusText}`);
+	return verifiedDetached(dist, trust, work);
+}
 
+/** Release and its detached Release.gpg, and `why` we are here if it is not a 404. */
+async function verifiedDetached(dist: string, trust: Trust, work: string, why?: string): Promise<string> {
 	const data = join(work, "Release");
 	const sig = join(work, "Release.gpg");
-	await Bun.write(data, await (await get(`${dist}/Release`)).arrayBuffer());
-	await Bun.write(sig, await (await get(`${dist}/Release.gpg`)).arrayBuffer());
+	for (const [name, path] of [
+		["Release", data],
+		["Release.gpg", sig],
+	] as const) {
+		const res = await fetch(`${dist}/${name}`);
+		if (!res.ok) {
+			die(`${why ? `${why}, and ` : ""}GET ${dist}/${name} -> ${res.status} ${res.statusText}`);
+		}
+		await Bun.write(path, new Uint8Array(await res.arrayBuffer()));
+	}
 	return verifyDetached(sig, data, trust.fingerprint, trust.keyring);
 }
 

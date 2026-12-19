@@ -16,12 +16,6 @@ export function normalizeFingerprint(fpr: string): string {
 	return fpr.replace(/\s+/g, "").toUpperCase();
 }
 
-/** Verify a clearsigned document and return its body. */
-export async function verifyClearsigned(path: string, fingerprint: string, keyring?: string): Promise<string> {
-	await verify([path], basename(path), fingerprint, keyring);
-	return clearsignedBody(readFileSync(path, "utf8"), basename(path));
-}
-
 /**
  * Verify a document against a detached signature and return the document.
  *
@@ -39,31 +33,67 @@ export async function verifyDetached(
 }
 
 /**
+ * Why a signature was not accepted. Only `bad` is a statement about the
+ * document's bytes: the others are about keys, and say the same thing whichever
+ * signed form of the document is asked.
+ */
+export type Failure = { kind: "bad" | "nopubkey" | "signer" | "error"; message: string };
+
+/** Verify a clearsigned document, returning its body, or why it was refused. */
+export async function checkClearsigned(
+	path: string,
+	fingerprint: string,
+	keyring?: string,
+): Promise<{ body: string } | { failure: Failure }> {
+	const failure = await check([path], basename(path), fingerprint, keyring);
+	if (failure) return { failure };
+	return { body: clearsignedBody(readFileSync(path, "utf8"), basename(path)) };
+}
+
+async function verify(files: string[], label: string, fingerprint: string, keyring?: string): Promise<void> {
+	const failure = await check(files, label, fingerprint, keyring);
+	if (failure) die(failure.message);
+}
+
+/**
  * gpg exits 0 for a good signature from a key you hold but have never
  * certified, so the exit code alone is not a decision — the VALIDSIG
  * fingerprint is. Comparing it to a pinned value is what makes "signed"
  * mean "signed by the party we meant".
  */
-async function verify(files: string[], label: string, fingerprint: string, keyring?: string): Promise<void> {
+async function check(
+	files: string[],
+	label: string,
+	fingerprint: string,
+	keyring?: string,
+): Promise<Failure | undefined> {
 	const args = keyring ? ["--no-default-keyring", "--keyring", keyring] : [];
 	const res = await $`gpg ${args} --status-fd 1 --verify -- ${files}`.quiet().nothrow();
 	const status = res.stdout.toString();
 
 	if (status.includes("[GNUPG:] NO_PUBKEY")) {
 		const id = status.split("NO_PUBKEY ")[1]?.split("\n")[0]?.trim() ?? "?";
-		die(
-			`the index is signed by key ${id}, which is not in ${keyring ?? "your keyring"}.\n` +
+		return {
+			kind: "nopubkey",
+			message:
+				`the index is signed by key ${id}, which is not in ${keyring ?? "your keyring"}.\n` +
 				`  import it out of band first, e.g.:  curl -fsSL <key-url> | gpg --import`,
-		);
+		};
 	}
-	if (res.exitCode !== 0) die(`signature check failed for ${label}:\n${res.stderr.toString().trim()}`);
+	if (res.exitCode !== 0) {
+		return {
+			kind: status.includes("[GNUPG:] BADSIG ") ? "bad" : "error",
+			message: `signature check failed for ${label}:\n${res.stderr.toString().trim()}`,
+		};
+	}
 
 	const validsig = status.split("\n").find((l) => l.startsWith("[GNUPG:] VALIDSIG "));
 	const signer = validsig?.split(/\s+/)[2];
-	if (!signer) die(`gpg reported no VALIDSIG for ${label}:\n${status.trim()}`);
+	if (!signer) return { kind: "error", message: `gpg reported no VALIDSIG for ${label}:\n${status.trim()}` };
 	if (normalizeFingerprint(signer) !== fingerprint) {
-		die(`${label} is signed by ${signer}, not by the expected ${fingerprint}`);
+		return { kind: "signer", message: `${label} is signed by ${signer}, not by the expected ${fingerprint}` };
 	}
+	return undefined;
 }
 
 /** The signed payload of a clearsigned document: between the armor headers and the signature. */

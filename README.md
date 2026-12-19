@@ -40,8 +40,11 @@ This tool keeps all three.
 
 1. Fetches `dists/<suite>/InRelease` and verifies the clearsignature with `gpg`,
    or, if the repository has no `InRelease`, `Release` and its detached
-   `Release.gpg`, as apt does. Either way it then **asserts the signer is the
-   fingerprint you named**. `gpg` exits 0 for a good signature from any key in
+   `Release.gpg`, as apt does. If `InRelease` is there but its signature is
+   bad, it warns and tries the detached pair: publishers do get `InRelease`
+   wrong while `Release.gpg` is fine, and anyone able to corrupt `InRelease`
+   could have made it a 404 anyway. Either way it then **asserts the signer is
+   the fingerprint you named**. `gpg` exits 0 for a good signature from any key in
    your keyring, so the exit code alone decides nothing; the pin does.
 2. Rejects an index whose `Valid-Until` has passed, so a stale or replayed index
    can't be served back to you indefinitely.
@@ -341,7 +344,11 @@ bun test
   No network.
 - `repo.test.ts` — which signed form of `Release` is fetched: `InRelease` first,
   and `Release` + `Release.gpg` only when `InRelease` is a 404, never after any
-  other error. Needs `gpg`, but no network and no key.
+  other fetch error. Needs `gpg`, but no network and no key.
+- `fallback.test.ts` — an `InRelease` with a bad signature falls back to a good
+  `Release.gpg`; a bad pair, a bad `InRelease` with no pair, and an `InRelease`
+  from an unexpected signer are each refused. Makes throwaway keys, so it needs
+  `gpg` but no network.
 - `debformat.test.ts` — what the `.deb` reader accepts and what it refuses: member
   order, `ar` long-name extensions, every compression `deb(5)` allows, and the
   hostile shapes — a path that climbs out of the package, an absolute path, a

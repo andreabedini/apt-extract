@@ -42,10 +42,13 @@ carries; it is the only thing `.releaserc.json` runs at release time.
    SHA256 of the package index from that verified `Release` → SHA256 of the
    `.deb` from that verified index. Every hop, every run.
 
-   The signature is the clearsigned `InRelease` or, when that is a 404 and only
-   then, the detached `Release` + `Release.gpg`, as apt does. Both forms are
-   held to the same pin, and the body parsed is the file gpg checked, never a
-   second fetch.
+   The signature is the clearsigned `InRelease` or, when that is a 404 or its
+   signature is bad (`BADSIG`), the detached `Release` + `Release.gpg`. Nothing
+   else falls back: not another fetch error, not a missing key, not an
+   unexpected signer. Falling back on `BADSIG` gives an attacker nothing a 404
+   did not already give them. Both forms are held to the same pin, and the body
+   parsed is the file gpg checked, never a second fetch and never the refused
+   `InRelease`.
 
    A `.deb` named directly has no index, and is never dressed up as if it had
    one: it prints its digest and says nothing vouched for it. `sha256 ok` is
@@ -120,6 +123,9 @@ the record.
 - `repo.test.ts` — which signed form of `Release` is fetched: `InRelease` first,
   the detached pair only after a 404. Serves junk over `Bun.serve`, so it needs
   `gpg` but no network and no key.
+- `fallback.test.ts` — when a refused `InRelease` falls back to the detached pair:
+  on `BADSIG` only, never on an unexpected signer. Makes throwaway keys in a
+  throwaway `GNUPGHOME`, so it needs `gpg` but no network.
 - `debformat.test.ts` — what the `.deb` reader accepts and refuses, including the
   hostile shapes `tar` and `ar` will not build for you. Fixtures are assembled
   byte by byte in the test; the xz and bzip2 ones are embedded base64, because
