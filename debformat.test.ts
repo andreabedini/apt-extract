@@ -168,7 +168,7 @@ test("the members are identified by position, not by name", async () => {
 				["control.tar", CONTROL],
 			]),
 		);
-		expect(debMembers(path)).rejects.toThrow(/second member is not control.tar/);
+		await expect(debMembers(path)).rejects.toThrow(/second member is not control.tar/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -179,11 +179,11 @@ test("a non-.deb, an old-format .deb and a future version are each refused", asy
 	try {
 		const notAr = join(dir, "plain");
 		writeFileSync(notAr, "just a file\n");
-		expect(readMembers(notAr)).rejects.toThrow(/missing the ar magic/);
+		await expect(readMembers(notAr)).rejects.toThrow(/missing the ar magic/);
 
 		const old = join(dir, "old.deb");
 		writeFileSync(old, "0.939000\n1234\n");
-		expect(readMembers(old)).rejects.toThrow(/deb-old/);
+		await expect(readMembers(old)).rejects.toThrow(/deb-old/);
 
 		const future = join(dir, "future.deb");
 		writeFileSync(
@@ -194,7 +194,7 @@ test("a non-.deb, an old-format .deb and a future version are each refused", asy
 				["data.tar", tar([])],
 			]),
 		);
-		expect(debMembers(future)).rejects.toThrow(/format version 3.0 is not supported/);
+		await expect(debMembers(future)).rejects.toThrow(/format version 3.0 is not supported/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -206,7 +206,7 @@ test("ar long-name extensions are refused rather than resolved", async () => {
 		const path = join(dir, "gnu.deb");
 		// A GNU name table, which deb(5) does not permit.
 		writeFileSync(path, ar([["//", enc.encode("a-very-long-member-name/\n")]]));
-		expect(readMembers(path)).rejects.toThrow(/long-name extension/);
+		await expect(readMembers(path)).rejects.toThrow(/long-name extension/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -218,7 +218,7 @@ test("a member that runs past the end of the file is refused", async () => {
 		const path = join(dir, "short.deb");
 		const good = ar([["debian-binary", enc.encode("2.0\n")]]);
 		writeFileSync(path, good.subarray(0, good.length - 2)); // lose the body
-		expect(readMembers(path)).rejects.toThrow(/past the end|truncated/);
+		await expect(readMembers(path)).rejects.toThrow(/past the end|truncated/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
